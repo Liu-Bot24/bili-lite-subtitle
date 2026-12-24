@@ -69,8 +69,13 @@
     await writeCacheStore([]);
   }
 
+  async function translationScope(config) {
+    return sha256Text(JSON.stringify([config.provider || "custom", config.baseUrl || "", config.model]));
+  }
+
   async function createTranslationCacheKey(parts = {}) {
     const text = [
+      parts.scope,
       parts.bvid || "",
       parts.cid || "",
       parts.page || "",
@@ -216,6 +221,7 @@
       return false;
     }
     return (
+      Boolean(parts.scope) && entry.scope === parts.scope &&
       stringKey(entry.bvid) === stringKey(parts.bvid) &&
       stringKey(entry.cid) === stringKey(parts.cid) &&
       stringKey(entry.page) === stringKey(parts.page) &&
@@ -261,6 +267,7 @@
     pruneStoredTranslationCache,
     clearTranslationCache,
     createTranslationCacheKey,
+    translationScope,
     hashCues,
     pruneTranslationCacheEntries,
   };

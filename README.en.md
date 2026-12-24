@@ -21,7 +21,7 @@ You can use it on its own to download subtitles. If you also use [danmu.liu-qi.c
 - Double-click a subtitle line to jump to that playback time
 - Copy visible subtitle lines with timestamps
 - Download subtitles as TXT or SRT
-- Translate the current subtitles after configuring an OpenAI-compatible model
+- Translate subtitles with Bilibili Index-Translate or a custom OpenAI-compatible service
 - Switch between original subtitles and generated translations from the subtitle language menu
 - Open the matching AI deep analysis page
 
@@ -48,7 +48,8 @@ After installation, open a Bilibili video page and use the subtitle panel on the
 1. Sign in to Bilibili and open a regular video page.
 2. Find the `字幕列表` panel on the right side of the page.
 3. Select a subtitle language, or search by keyword.
-4. To translate, click the gear to open the extension settings page, save your Base URL, Model, and API Key, return to the video, then choose a target language and click `翻译为`.
+4. Click `Translate to` to start. New installations and upgrades without a complete translation configuration use Bilibili Index-Translate-2B without an API key. Existing custom configurations stay active.
+   Use the gear button to choose 9B, 35B-A3B, or a custom service with your own Base URL, Model, and API Key. Click `Save` to keep your choice for future translations.
 5. After translation, select the generated subtitle from the subtitle language menu.
 6. Click `复制字幕`, `下载 TXT`, or `下载 SRT`.
 7. Click `AI分析` to open [danmu.liu-qi.cn](https://danmu.liu-qi.cn/) in the deep subtitle analysis view.
@@ -64,6 +65,7 @@ The extension only requests the permissions needed for subtitle features:
 
 - `downloads`: save subtitle files to your local downloads folder
 - `storage`: save model settings, interface language, and translation cache
+- `declarativeNetRequestWithHostAccess`: set a client identifier and remove origin, referrer, and cookie headers only for the extension's individual Bilibili translation requests
 - `https://www.bilibili.com/video/*`: show the subtitle panel on Bilibili video pages
 - `https://api.bilibili.com/*`: read subtitle tracks and video information
 - `https://*.hdslb.com/*`: fetch subtitle file content

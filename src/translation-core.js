@@ -2,6 +2,36 @@
   "use strict";
 
   const DEFAULT_TARGET_LANGUAGE = "en";
+  const INDEX_MODELS = Object.freeze(["Index-Translate-2B", "Index-Translate-9B", "Index-Translate-35B-A3B"]);
+  const SERVICE_KEY = "bdsp.translationService.v1";
+  const CUSTOM_CONFIG_KEY = "bdsp.llmConfig.v1";
+
+  function serviceChanged(changes) {
+    const change = changes[SERVICE_KEY];
+    if (!change) return false;
+    const { oldValue, newValue } = change;
+    const active = value => value?.provider === "bilibili" ? value.indexModel : value?.customRevision;
+    return oldValue?.provider !== newValue?.provider || active(oldValue) !== active(newValue);
+  }
+
+  function serviceSelection(stored) {
+    const saved = stored[SERVICE_KEY];
+    if (saved != null) return saved;
+
+    // Older versions saved empty API fields even on a language-only change.
+    // Resolve defaults at read time so the first click never races onInstalled.
+    const legacy = stored[CUSTOM_CONFIG_KEY];
+    if (legacy) {
+      try {
+        validateLlmConfig({ ...legacy, provider: "custom" });
+        return { provider: "custom", indexModel: INDEX_MODELS[0] };
+      } catch {
+        // Leave incomplete fields intact for editing in the settings page.
+      }
+    }
+    return { provider: "bilibili", indexModel: INDEX_MODELS[0] };
+  }
+
   const DEFAULT_BATCH_SIZE = 40;
   const DEFAULT_BATCH_WORKERS = 16;
   const DEFAULT_MAX_RETRIES = 2;
@@ -81,6 +111,11 @@
   }
 
   function validateLlmConfig(config = {}) {
+    if (config.provider === "bilibili") {
+      if (!INDEX_MODELS.includes(config.model)) throw new Error("Invalid Index-Translate model.");
+      return { provider: "bilibili", model: config.model };
+    }
+    if (config.provider && config.provider !== "custom") throw new Error("Invalid translation service.");
     const normalized = normalizeLlmConfig(config);
     if (!normalized.baseUrl || !normalized.model || !normalized.apiKey) {
       throw new Error("LLM configuration is incomplete.");
@@ -143,7 +178,7 @@
       throw new Error("Translation request function is required.");
     }
 
-    const batches = splitArray(sourceCues, normalizePositiveInteger(options.batchSize, DEFAULT_BATCH_SIZE));
+    const batches = splitArray(sourceCues, normalizePositiveInteger(options.batchSize, DEFAULT_BATCH_SIZE), options.maxChars);
     const progress = createProgressEmitter(options.onProgress);
     const translated = [];
     const failures = [];
@@ -152,11 +187,17 @@
     let nextBatchIndex = 0;
     let doneBatches = 0;
     await progress({ stage: "started", done: 0, total: batches.length });
+    let stopped = false;
     async function worker() {
-      while (nextBatchIndex < batches.length) {
+      while (!stopped && nextBatchIndex < batches.length) {
         const batchIndex = nextBatchIndex;
         nextBatchIndex += 1;
-        await translateBatchAtIndex(batchIndex);
+        try {
+          await translateBatchAtIndex(batchIndex);
+        } catch (error) {
+          stopped = true;
+          throw error;
+        }
       }
     }
     async function translateBatchAtIndex(batchIndex) {
@@ -225,6 +266,7 @@
           failures: [],
         };
       } catch (error) {
+        if (error?.fatal) throw error;
         lastError = error;
         if (attempt < options.maxRetries - 1) {
           await options.onProgress?.({
@@ -384,6 +426,7 @@
           repairedCue = alignTranslatedCues([sourceCue], items)[0] || null;
           break;
         } catch (error) {
+          if (error?.fatal) throw error;
           lastError = error;
           if (attempt < maxRetries - 1) {
             await progress({
@@ -462,11 +505,19 @@
     return Math.max(1, Math.min(requested, Math.max(1, Number(itemCount) || 1)));
   }
 
-  function splitArray(items, size) {
+  function splitArray(items, size, maxChars = Infinity) {
     const chunks = [];
-    for (let index = 0; index < items.length; index += size) {
-      chunks.push(items.slice(index, index + size));
+    let batch = [], chars = 0;
+    for (const item of items) {
+      if (batch.length && (batch.length >= size || chars + item.content.length > maxChars)) {
+        chunks.push(batch);
+        batch = [];
+        chars = 0;
+      }
+      batch.push(item);
+      chars += item.content.length;
     }
+    if (batch.length) chunks.push(batch);
     return chunks;
   }
 
@@ -492,6 +543,7 @@
   }
 
   global.BiliSubtitleTranslationCore = {
+    INDEX_MODELS, SERVICE_KEY, CUSTOM_CONFIG_KEY, serviceSelection, serviceChanged,
     TARGET_LANGUAGES,
     getTargetLanguages,
     normalizeTargetLanguage,

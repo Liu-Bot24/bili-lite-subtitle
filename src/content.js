@@ -79,6 +79,7 @@
   const refs = {};
   let routeTimer = 0;
   let placementObserver = null;
+  let serviceRevision = 0;
   let parsedInitialState = null;
   let overlayDragState = null;
   let overlayPositionSaveTimer = 0;
@@ -759,6 +760,23 @@
   function registerSettingsChangeListener() {
     chrome.storage?.onChanged?.addListener((changes, area) => {
       if (area !== "local") return;
+      if (Translation.serviceChanged(changes)) {
+        serviceRevision++;
+        const selected = state.tracks.find(track => track.id === state.selectedTrackId);
+        state.tracks = state.tracks.filter(track => track.kind !== "ai");
+        if (selected?.kind === "ai") {
+          state.selectedTrackId = selected.sourceTrackId;
+          state.cues = cloneCues(selected.sourceCues);
+          state.activeCue = null;
+        }
+        state.translationRequestId = "";
+        state.translationTrackId = "";
+        state.translating = false;
+        if (selected) {
+          setStatusKey("status.translationChanged", {}, "muted");
+          renderAll();
+        }
+      }
       if (changes[UI_LOCALE_STORAGE_KEY]) {
         const value = changes[UI_LOCALE_STORAGE_KEY].newValue;
         uiLocaleOverride = ["zh", "en"].includes(value) ? value : "auto";
@@ -1803,12 +1821,15 @@
   }
 
   async function translateCurrentSubtitle() {
+    const revision = serviceRevision;
+    let scope;
     const selectedTrack = state.tracks.find((track) => track.id === state.selectedTrackId);
     if (!selectedTrack || state.translating) {
       return;
     }
     try {
       const status = await sendMessage(MessageType.GET_SETTINGS_STATUS);
+      scope = status.scope;
       if (!status.configured) {
         setStatusKey("status.translationNeedsConfig", {}, "warn");
         await openSettings();
@@ -1819,7 +1840,7 @@
       return;
     }
     // The selected track can change while the configuration lookup is in flight.
-    if (state.translating || state.selectedTrackId !== selectedTrack.id || !state.tracks.includes(selectedTrack)) return;
+    if (revision !== serviceRevision || state.translating || state.selectedTrackId !== selectedTrack.id || !state.tracks.includes(selectedTrack)) return;
 
     const targetLanguage = Translation.normalizeTargetLanguage(state.targetLanguage);
     const requestId = createTranslationRequestId();
@@ -1832,6 +1853,7 @@
     try {
       const translationSource = await resolveTranslationSource(selectedTrack);
       const sourceTrack = translationSource?.sourceTrack;
+      if (revision !== serviceRevision || !state.tracks.includes(sourceTrack)) return;
       const sourceCues = cloneCues(translationSource?.sourceCues);
       if (!sourceTrack || !sourceCues.length) {
         setStatusKey("status.contentEmpty", {}, "warn");
@@ -1847,6 +1869,7 @@
 
       const sourceHash = await TranslationCache.hashCues(sourceCues);
       const cacheKey = await TranslationCache.createTranslationCacheKey({
+        scope,
         bvid: state.bvid,
         cid: state.cid,
         page: state.page,
@@ -1855,6 +1878,7 @@
         sourceHash,
       });
       const cached = await TranslationCache.getCachedTranslation(cacheKey);
+      if (revision !== serviceRevision || !state.tracks.includes(sourceTrack)) return;
       if (cached?.cues?.length) {
         addGeneratedSubtitleTrack({
           sourceTrack,
@@ -1869,6 +1893,7 @@
       }
 
       const response = await sendMessage(MessageType.TRANSLATE_SUBTITLE, {
+        scope,
         bvid: state.bvid,
         cid: state.cid,
         page: state.page,
@@ -1884,6 +1909,7 @@
         cues: sourceCues,
         requestId,
       });
+      if (revision !== serviceRevision || !state.tracks.includes(sourceTrack)) return;
       const translatedCues = normalizeCues(response);
       const failures = Array.isArray(response.failures) ? response.failures : [];
       addGeneratedSubtitleTrack({
@@ -1894,7 +1920,8 @@
         failures,
         cacheId: cacheKey,
       });
-      await TranslationCache.putCachedTranslation({
+      if (!failures.length) await TranslationCache.putCachedTranslation({
+        scope,
         id: cacheKey,
         bvid: state.bvid,
         cid: state.cid,
@@ -1906,14 +1933,26 @@
         cues: translatedCues,
         failures,
       });
-      setTranslationResultStatus(translatedCues.length, failures, false);
+      if (revision === serviceRevision) setTranslationResultStatus(translatedCues.length, failures, false);
     } catch (error) {
+      if (revision !== serviceRevision) return;
+      const pending = state.tracks.find(track => track.pending && track.requestId === requestId);
+      if (pending) {
+        state.tracks = state.tracks.filter(track => track !== pending);
+        if (state.selectedTrackId === pending.id) {
+          state.selectedTrackId = pending.sourceTrackId;
+          state.cues = pending.sourceCues;
+        }
+        renderAll();
+      }
       setStatus(error.message || t("error.translationFailed"), "error");
     } finally {
-      state.translating = false;
-      state.translationRequestId = "";
-      state.translationTrackId = "";
-      updateTranslationControls();
+      if (state.translationRequestId === requestId) {
+        state.translating = false;
+        state.translationRequestId = "";
+        state.translationTrackId = "";
+        updateTranslationControls();
+      }
     }
   }
 
@@ -2016,9 +2055,13 @@
     }
 
     let cachedEntries = [];
+    const revision = serviceRevision;
     try {
+      const status = await sendMessage(MessageType.GET_SETTINGS_STATUS);
+      if (!status.configured || !status.scope) return false;
       const sourceHash = await TranslationCache.hashCues(sourceCues);
       cachedEntries = await TranslationCache.getCachedTranslationsForSource({
+        scope: status.scope,
         bvid: state.bvid,
         cid: state.cid,
         page: state.page,
@@ -2028,7 +2071,7 @@
     } catch {
       return false;
     }
-    if (!cachedEntries.length) {
+    if (!cachedEntries.length || revision !== serviceRevision || !state.tracks.includes(sourceTrack)) {
       return false;
     }
 

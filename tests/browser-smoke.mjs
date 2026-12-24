@@ -126,6 +126,50 @@ try {
   await page.locator(`${panel} .bdsp-cue-text`).filter({ hasText: 'Synthetic subtitle' }).waitFor();
   await page.locator(`${panel} [data-role="cue-search"]`).fill('Synthetic');
   checks.push('translation uses saved model/key in background; clearing cache restores original track');
+  await worker.evaluate(() => {
+    globalThis.indexRequests = [];
+    globalThis.fetch = async (url, init) => {
+      const {model} = JSON.parse(init.body);
+      if (!url.startsWith('https://index-translate.bilibili.com/v1/chat/completions?bdsp=') || init.headers.Authorization) {
+        throw new Error('Invalid preset request');
+      }
+      indexRequests.push(model);
+      if (model.endsWith('2B')) await new Promise(resolve => { globalThis.releaseOld = resolve; });
+      return Response.json({choices:[{message:{content:'<s0>译文 ' + model + '</s0>'}}]});
+    };
+  });
+  const chooseIndex = async model => {
+    await options.selectOption('#provider','bilibili');
+    await options.selectOption('#index-model',model);
+    await options.click('button[type="submit"]');
+    await options.locator('#status').filter({ hasText:'已保存' }).waitFor();
+  };
+  await chooseIndex('Index-Translate-2B');
+  await page.locator(`${panel} [data-role="cue-search"]`).fill('');
+  const translate = page.locator(`${panel} [data-action="translate-current"]`);
+  await translate.click();
+  await worker.evaluate(async () => {
+    for(let i=0;i<100 && !globalThis.releaseOld;i++) await new Promise(resolve=>setTimeout(resolve,20));
+    if(!globalThis.releaseOld) throw new Error('No 2B request');
+  });
+  await chooseIndex('Index-Translate-9B');
+  await translate.click();
+  const newer = page.locator(`${panel} .bdsp-cue-text`).filter({ hasText:'译文 Index-Translate-9B' });
+  await newer.waitFor({timeout:5000});
+  await worker.evaluate(() => globalThis.releaseOld());
+  await page.waitForFunction(() => document.querySelector('#bili-subtitle-lite-panel [data-action="translate-current"]:enabled'));
+  await translate.click();
+  await page.locator(`${panel} [data-role="status"]`).filter({hasText:'已读取缓存译文'}).waitFor({timeout:5000});
+  assert.equal(await newer.count(),1);
+  assert.deepEqual(await worker.evaluate(()=>globalThis.indexRequests),['Index-Translate-2B','Index-Translate-9B']);
+  assert.equal(await worker.evaluate(async()=> (await chrome.declarativeNetRequest.getSessionRules()).length),0);
+  await options.selectOption('#provider','custom');
+  assert.equal(await options.inputValue('#model'),'updated-test-model');
+  assert.equal(await options.inputValue('#api-key'),'synthetic-test-key');
+  await options.click('button[type="submit"]');
+  await page.locator(`${panel} .bdsp-cue-text`).filter({hasText:'Synthetic subtitle'}).waitFor();
+  await page.locator(`${panel} [data-role="cue-search"]`).fill('Synthetic');
+  checks.push('late 2B response cannot overwrite 9B, cached 9B is reused, custom settings are preserved');
   const wasDetached = await page.evaluate(() => {
     window.originalPanel = document.getElementById('bili-subtitle-lite-panel');
     window.mountTiming.hostReplaced = performance.now();

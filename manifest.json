@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "__MSG_extensionName__",
   "short_name": "__MSG_extensionShortName__",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "default_locale": "en",
   "description": "__MSG_extensionDescription__",
   "icons": {
@@ -21,6 +21,7 @@
     }
   },
   "permissions": [
+    "declarativeNetRequestWithHostAccess",
     "downloads",
     "storage"
   ],
@@ -31,7 +32,7 @@
     "https://*/*"
   ],
   "background": {
-    "service_worker": "src/background.js",
+    "service_worker": "src/worker-v2.js",
     "type": "module"
   },
   "content_scripts": [

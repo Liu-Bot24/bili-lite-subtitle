@@ -1,11 +1,11 @@
 import "./bilibili-api.js";
 import "./translation-core.js";
 import "./translation-cache.js";
+import { requestIndexItems } from "./index-translate.js";
 
 const Api = globalThis.BilibiliSubtitleApi;
 const Translation = globalThis.BiliSubtitleTranslationCore;
 const TranslationCache = globalThis.BiliSubtitleTranslationCache;
-const LLM_CONFIG_STORAGE_KEY = "bdsp.llmConfig.v1";
 const TRANSLATION_BATCH_SIZE = 25;
 const TRANSLATION_BATCH_WORKERS = 12;
 const MESSAGE_TYPES = new Set([
@@ -63,14 +63,14 @@ async function handleMessage(message, sender) {
 
   if (normalizedMessage.type === "GET_SETTINGS_STATUS") {
     const config = await readLlmConfig();
-    let configured = false;
+    let validated;
     try {
-      Translation.validateLlmConfig(config);
-      configured = true;
+      validated = Translation.validateLlmConfig(config);
     } catch {
-      // Incomplete or invalid saved settings are an expected user state.
+      return { type: "GET_SETTINGS_STATUS_RESULT", configured: false };
     }
-    return { type: "GET_SETTINGS_STATUS_RESULT", configured };
+    return { type: "GET_SETTINGS_STATUS_RESULT", configured: true,
+      scope: await TranslationCache.translationScope(validated) };
   }
 
   if (normalizedMessage.type === "GET_VIDEO_SUBTITLES") {
@@ -246,6 +246,10 @@ async function handleOpenSiteResult(message, sender) {
 
 async function handleTranslateSubtitle(message, sender) {
   const llmConfig = Translation.validateLlmConfig(await readLlmConfig());
+  const index = llmConfig.provider === "bilibili";
+  if (message.scope !== await TranslationCache.translationScope(llmConfig)) {
+    throw new Error("Translation settings changed. Please retry.");
+  }
   const targetLanguage = Translation.normalizeTargetLanguage(message.targetLanguage);
   const sourceCues = normalizeMessageCues(message.cues);
   if (!sourceCues.length) {
@@ -260,16 +264,33 @@ async function handleTranslateSubtitle(message, sender) {
     pageUrl: message.pageUrl || "",
   };
   const reportProgress = createTranslationProgressReporter(sender, message.requestId, targetLanguage);
-  const translatedCues = await Translation.translateCuesWithRetry(sourceCues, {
-    targetLanguage,
-    metadata,
-    batchSize: TRANSLATION_BATCH_SIZE,
-    batchWorkers: TRANSLATION_BATCH_WORKERS,
-    maxRetries: 2,
-    maxSplitDepth: 4,
-    onProgress: reportProgress,
-    requestItems: (segments) => requestLlmTranslationItems(segments, targetLanguage, metadata, llmConfig),
-  });
+  let stopped = false;
+  function onChange(changes, area) {
+    if (area === "local" && Translation.serviceChanged(changes)) stopped = true;
+  }
+  chrome.storage.onChanged.addListener(onChange);
+  let translatedCues;
+  try {
+    translatedCues = await Translation.translateCuesWithRetry(sourceCues, {
+      targetLanguage,
+      metadata,
+      batchSize: index ? 8 : TRANSLATION_BATCH_SIZE,
+      batchWorkers: index ? 2 : TRANSLATION_BATCH_WORKERS,
+      maxChars: index ? 1800 : Infinity,
+      maxRetries: 2,
+      maxSplitDepth: 4,
+      onProgress: reportProgress,
+      requestItems(segments, context) {
+        if (stopped) throw Object.assign(new Error("Translation settings changed."), { fatal: true });
+        return index
+          ? requestIndexItems(segments, targetLanguage, llmConfig.model, context)
+          : requestLlmTranslationItems(segments, targetLanguage, metadata, llmConfig);
+      },
+    });
+  } finally {
+    stopped = true;
+    chrome.storage.onChanged.removeListener(onChange);
+  }
 
   return {
     type: "TRANSLATE_SUBTITLE_RESULT",
@@ -360,8 +381,11 @@ function isResponseFormatUnsupportedError(error) {
 }
 
 async function readLlmConfig() {
-  const stored = await chromeStorageGet(LLM_CONFIG_STORAGE_KEY);
-  return stored?.[LLM_CONFIG_STORAGE_KEY] || {};
+  const stored = await chromeStorageGet([Translation.CUSTOM_CONFIG_KEY, Translation.SERVICE_KEY]);
+  const { provider, indexModel } = Translation.serviceSelection(stored);
+  return provider === "custom"
+    ? { ...stored[Translation.CUSTOM_CONFIG_KEY], provider }
+    : { provider, model: indexModel };
 }
 
 function normalizeMessageCues(cues) {

@@ -15,7 +15,7 @@ function background(config, options = {}) {
       },
       storage: { local: { get(key, callback) {
         if (options.failStorage) context.chrome.runtime.lastError = { message: 'Storage unavailable' };
-        callback({ 'bdsp.llmConfig.v1': config });
+        callback({ 'bdsp.llmConfig.v1': config, ...options.stored });
         delete context.chrome.runtime.lastError;
       } } },
     },
@@ -30,20 +30,54 @@ function background(config, options = {}) {
   };
 }
 
-test('old configuration key works and status exposes only readiness', async () => {
+test('old configuration key works and status exposes only readiness and an opaque scope', async () => {
   const config = { baseUrl: 'https://example.com/v1', model: 'test-model', apiKey: 'synthetic-test-key' };
   const b = background(config);
   const reply = await b.send({ type: 'GET_SETTINGS_STATUS' });
-  assert.deepEqual(JSON.parse(JSON.stringify(reply)), { ok: true, type: 'GET_SETTINGS_STATUS_RESULT', configured: true });
+  const { scope, ...status } = reply;
+  assert.match(scope, /^[a-f0-9]+$/);
+  assert.deepEqual(JSON.parse(JSON.stringify(status)), { ok: true, type: 'GET_SETTINGS_STATUS_RESULT', configured: true });
   assert.equal(b.opened, 0);
 });
 
-test('missing and invalid settings are not configured', async () => {
-  for (const config of [undefined, {}, { baseUrl: 'file:///tmp', model: 'x', apiKey: 'synthetic-test-key' }]) {
-    const reply = await background(config).send({ type: 'GET_SETTINGS_STATUS' });
-    assert.equal(reply.ok, true);
-    assert.equal(reply.configured, false);
+const status = (config, selection) => background(config, {
+  stored: { 'bdsp.translationService.v1': selection },
+}).send({ type: 'GET_SETTINGS_STATUS' });
+
+test('first click on empty storage uses 2B even before the install event', async () => {
+  const first = await status();
+  assert.equal(first.configured, true);
+  const chosen = await status(undefined, { provider: 'bilibili', indexModel: 'Index-Translate-2B' });
+  assert.equal(first.scope, chosen.scope);
+});
+
+test('installation defaults never supersede an existing choice or invalid model', async () => {
+  const custom = { baseUrl: 'https://example.com/v1', model: 'chosen', apiKey: 'synthetic' };
+  const first = await status();
+  assert.equal(first.configured, true);
+  assert.equal(first.scope, (await status(custom, {provider:'bilibili', indexModel:'Index-Translate-2B'})).scope);
+  assert.notEqual(first.scope, (await status(custom, {provider:'bilibili', indexModel:'Index-Translate-9B'})).scope);
+  assert.equal((await status(custom)).scope, (await status(custom, {provider:'custom'})).scope);
+  assert.notEqual(first.scope, (await status(custom)).scope);
+  assert.equal((await status(custom, {provider:'bilibili', indexModel:'unknown'})).configured, false);
+  assert.equal((await status(undefined, {provider:'custom'})).configured, false);
+});
+
+test('upgrading with only a language preference, empty fields or a draft uses 2B', async () => {
+  const expected = await status(undefined, { provider: 'bilibili', indexModel: 'Index-Translate-2B' });
+  for (const config of [{}, { baseUrl: '', model: '', apiKey: '' },
+    { baseUrl: 'https://example.test/v1', model: 'draft', apiKey: '   ' },
+    { baseUrl: 'file:///tmp', model: 'x', apiKey: 'synthetic-test-key' }]) {
+    const reply = await background(config, { stored: { 'bdsp.uiLocale.v1': 'zh' } }).send({ type: 'GET_SETTINGS_STATUS' });
+    assert.equal(reply.configured, true);
+    assert.equal(reply.scope, expected.scope);
   }
+});
+
+test('do not silently send subtitles to Bilibili if the chosen custom service is incomplete', async () => {
+  const reply = await status({ model: 'draft' }, { provider: 'custom' });
+  assert.equal(reply.configured, false);
+  assert.equal(reply.scope, undefined);
 });
 
 test('OPEN_SETTINGS has its own dispatch and preserves failure', async () => {
